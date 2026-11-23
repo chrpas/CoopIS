@@ -37,6 +37,7 @@ public class MemberService : IMemberService
                 m.MemberCode.ToLower().Contains(search) ||
                 m.FirstName.ToLower().Contains(search) ||
                 m.LastName.ToLower().Contains(search) ||
+                (m.FirstName + " " + m.LastName).ToLower().Contains(search) ||
                 m.Email.ToLower().Contains(search) ||
                 (m.Phone != null && m.Phone.ToLower().Contains(search)));
         }

@@ -1,7 +1,8 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useEffect, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../services/api";
-import { Member, FinancialPolicyResponse } from "../../types";
+import { memberService } from "../../services/memberService";
+import { Member, FinancialPolicyResponse, PagedResult } from "../../types";
 import {
   calculateLoanTerms,
   projectAmortizationSchedule,
@@ -11,7 +12,6 @@ import {
 } from "../../lib/services/loan-service";
 import {
   X,
-  User,
   Calculator,
   Calendar,
   CheckCircle2,
@@ -23,6 +23,9 @@ import {
   CreditCard,
   ChevronRight,
   ChevronLeft,
+  Search,
+  Loader2,
+  Check,
 } from "lucide-react";
 
 
@@ -43,11 +46,96 @@ export const LoanOriginationWizard: React.FC<LoanOriginationWizardProps> = ({
 
   // Form states
   const [memberId, setMemberId] = useState<string>("");
+  const [selectedMemberRecord, setSelectedMemberRecord] = useState<Member | null>(null);
+  const [memberSearch, setMemberSearch] = useState<string>("");
+  const [debouncedMemberSearch, setDebouncedMemberSearch] = useState<string>("");
+  const [isMemberDropdownOpen, setIsMemberDropdownOpen] = useState<boolean>(false);
+  const [highlightedIndex, setHighlightedIndex] = useState<number>(0);
+  const memberComboboxRef = useRef<HTMLDivElement>(null);
+
   const [principalAmount, setPrincipalAmount] = useState<number>(20000);
   const [loanReference, setLoanReference] = useState<string>(
     `LN-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`
   );
   const [notes, setNotes] = useState<string>("");
+
+  // Debounce server-side member search (scales cleanly to 100K+ members)
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedMemberSearch(memberSearch.trim());
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [memberSearch]);
+
+  // Close combobox dropdown on outside click
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (
+        memberComboboxRef.current &&
+        !memberComboboxRef.current.contains(event.target as Node)
+      ) {
+        setIsMemberDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
+
+  // Server-side paginated search for borrower members (max 20 results per query)
+  const { data: searchedMembersPage, isFetching: isSearchingMembers } = useQuery<
+    PagedResult<Member>
+  >({
+    queryKey: ["loan-wizard-member-search", debouncedMemberSearch],
+    queryFn: () =>
+      memberService.getMembers({
+        search: debouncedMemberSearch || undefined,
+        page: 1,
+        pageSize: 20,
+        sortBy: "lastname",
+        sortOrder: "asc",
+      }),
+    enabled: isOpen && step === 1,
+    placeholderData: (prev) => prev,
+  });
+
+  const filteredMembers = useMemo(() => {
+    if (searchedMembersPage?.items) {
+      return searchedMembersPage.items;
+    }
+    const q = memberSearch.trim().toLowerCase();
+    if (!q) return members.slice(0, 20);
+    return members
+      .filter(
+        (m) =>
+          `${m.firstName} ${m.lastName}`.toLowerCase().includes(q) ||
+          m.memberCode.toLowerCase().includes(q) ||
+          m.email.toLowerCase().includes(q)
+      )
+      .slice(0, 20);
+  }, [searchedMembersPage, members, memberSearch]);
+
+  const totalMatchingMembers =
+    searchedMembersPage?.totalCount ?? filteredMembers.length;
+
+  useEffect(() => {
+    setHighlightedIndex(0);
+  }, [debouncedMemberSearch, isMemberDropdownOpen]);
+
+  const handleSelectMember = (m: Member) => {
+    setMemberId(m.id);
+    setSelectedMemberRecord(m);
+    setMemberSearch(`${m.firstName} ${m.lastName} (${m.memberCode})`);
+    setIsMemberDropdownOpen(false);
+    setErrorMsg(null);
+  };
+
+  const handleClearMember = () => {
+    setMemberId("");
+    setSelectedMemberRecord(null);
+    setMemberSearch("");
+    setIsMemberDropdownOpen(true);
+    setErrorMsg(null);
+  };
 
   const { data: financialPolicy } = useQuery<FinancialPolicyResponse>({
     queryKey: ["financial-policy"],
@@ -71,10 +159,16 @@ export const LoanOriginationWizard: React.FC<LoanOriginationWizardProps> = ({
     return projectAmortizationSchedule(principalAmount, new Date(), activeInterestRate);
   }, [principalAmount, activeInterestRate]);
 
-  // Selected member object
+  // Selected member object (prefer stored record so server-searched members beyond initial page always resolve)
   const selectedMember = useMemo(() => {
-    return members.find((m) => m.id === memberId);
-  }, [members, memberId]);
+    if (selectedMemberRecord && selectedMemberRecord.id === memberId) {
+      return selectedMemberRecord;
+    }
+    return (
+      searchedMembersPage?.items.find((m) => m.id === memberId) ||
+      members.find((m) => m.id === memberId)
+    );
+  }, [selectedMemberRecord, searchedMembersPage, members, memberId]);
 
   // Quick preset amounts
   const presetAmounts = [5000, 15000, 25000, 35000, 50000, 70000, 80000];
@@ -100,6 +194,11 @@ export const LoanOriginationWizard: React.FC<LoanOriginationWizardProps> = ({
       onClose();
       // Reset state
       setStep(1);
+      setMemberId("");
+      setSelectedMemberRecord(null);
+      setMemberSearch("");
+      setDebouncedMemberSearch("");
+      setIsMemberDropdownOpen(false);
       setErrorMsg(null);
       setLoanReference(`LN-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`);
       setNotes("");
@@ -220,27 +319,163 @@ export const LoanOriginationWizard: React.FC<LoanOriginationWizardProps> = ({
           {/* STEP 1: BORROWER SELECTION */}
           {step === 1 && (
             <div className="space-y-6">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
-                  Select Registered Borrower Member
-                </label>
+              <div ref={memberComboboxRef}>
+                <div className="flex items-center justify-between mb-2">
+                  <label
+                    htmlFor="borrower-member-search"
+                    className="block text-xs font-bold text-slate-700 uppercase tracking-wider"
+                  >
+                    Select Registered Borrower Member
+                  </label>
+                  <span className="text-[11px] font-medium text-slate-400">
+                    Search by name, member code, or email
+                  </span>
+                </div>
                 <div className="relative">
-                  <select
-                    value={memberId}
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="borrower-member-search"
+                    type="text"
+                    autoComplete="off"
+                    value={memberSearch}
+                    onFocus={() => setIsMemberDropdownOpen(true)}
                     onChange={(e) => {
-                      setMemberId(e.target.value);
+                      const val = e.target.value;
+                      setMemberSearch(val);
+                      setIsMemberDropdownOpen(true);
+                      if (selectedMemberRecord) {
+                        setMemberId("");
+                        setSelectedMemberRecord(null);
+                      }
                       setErrorMsg(null);
                     }}
-                    className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 transition-all"
-                  >
-                    <option value="">-- Choose Member from Registry --</option>
-                    {members.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.firstName} {m.lastName} • [{m.memberCode}] — {m.status}
-                      </option>
-                    ))}
-                  </select>
-                  <User className="w-5 h-5 text-slate-400 absolute left-3 top-3.5 pointer-events-none" />
+                    onKeyDown={(e) => {
+                      if (!isMemberDropdownOpen && (e.key === "ArrowDown" || e.key === "Enter")) {
+                        setIsMemberDropdownOpen(true);
+                        return;
+                      }
+                      if (e.key === "ArrowDown") {
+                        e.preventDefault();
+                        setHighlightedIndex((prev) =>
+                          filteredMembers.length > 0 ? (prev + 1) % filteredMembers.length : 0
+                        );
+                      } else if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        setHighlightedIndex((prev) =>
+                          filteredMembers.length > 0
+                            ? (prev - 1 + filteredMembers.length) % filteredMembers.length
+                            : 0
+                        );
+                      } else if (e.key === "Enter" && isMemberDropdownOpen && filteredMembers[highlightedIndex]) {
+                        e.preventDefault();
+                        handleSelectMember(filteredMembers[highlightedIndex]);
+                      } else if (e.key === "Escape") {
+                        setIsMemberDropdownOpen(false);
+                      }
+                    }}
+                    placeholder="Type member name, code (e.g. MEM-2026-001), or email..."
+                    className="w-full pl-10 pr-10 py-3 bg-slate-50 border border-slate-300 rounded-xl text-sm font-medium text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
+                  />
+                  <div className="absolute right-3 top-1/2 -translate-y-1/2 flex items-center gap-1">
+                    {isSearchingMembers && (
+                      <Loader2 className="w-4 h-4 text-emerald-600 animate-spin" />
+                    )}
+                    {(memberSearch || memberId) && (
+                      <button
+                        type="button"
+                        onClick={handleClearMember}
+                        className="p-1 text-slate-400 hover:text-slate-600 rounded-md hover:bg-slate-200/70 transition-colors cursor-pointer"
+                        title="Clear selection"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+
+                  {isMemberDropdownOpen && (
+                    <div className="absolute z-30 mt-1.5 w-full bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden">
+                      <div className="max-h-64 overflow-y-auto divide-y divide-slate-100">
+                        {isSearchingMembers && filteredMembers.length === 0 ? (
+                          <div className="py-6 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+                            <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+                            Searching member registry...
+                          </div>
+                        ) : filteredMembers.length === 0 ? (
+                          <div className="py-6 px-4 text-center text-xs text-slate-500">
+                            No members found matching &ldquo;{memberSearch}&rdquo;.
+                          </div>
+                        ) : (
+                          filteredMembers.map((m, idx) => {
+                            const isSelected = m.id === memberId;
+                            const isHighlighted = idx === highlightedIndex;
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onMouseEnter={() => setHighlightedIndex(idx)}
+                                onClick={() => handleSelectMember(m)}
+                                className={`w-full px-3.5 py-2.5 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                                  isSelected
+                                    ? "bg-emerald-50/90"
+                                    : isHighlighted
+                                    ? "bg-slate-50"
+                                    : "bg-white hover:bg-slate-50"
+                                }`}
+                              >
+                                <div className="flex items-center gap-3 min-w-0">
+                                  <div className="w-8 h-8 rounded-full bg-slate-100 text-slate-700 font-bold text-xs flex items-center justify-center shrink-0">
+                                    {m.firstName?.[0]}
+                                    {m.lastName?.[0]}
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-2">
+                                      <span className="text-xs font-bold text-slate-900 truncate">
+                                        {m.firstName} {m.lastName}
+                                      </span>
+                                      <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200 shrink-0">
+                                        {m.memberCode}
+                                      </span>
+                                    </div>
+                                    <div className="text-[11px] text-slate-500 truncate">
+                                      {m.email}
+                                    </div>
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span
+                                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                      m.status === "ACTIVE"
+                                        ? "bg-emerald-100 text-emerald-800"
+                                        : "bg-slate-100 text-slate-600"
+                                    }`}
+                                  >
+                                    {m.status}
+                                  </span>
+                                  {isSelected && (
+                                    <Check className="w-4 h-4 text-emerald-600" />
+                                  )}
+                                </div>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                      {totalMatchingMembers > filteredMembers.length && (
+                        <div className="px-3.5 py-2 bg-slate-50 border-t border-slate-200 text-[11px] text-slate-500 flex items-center justify-between">
+                          <span>
+                            Showing top {filteredMembers.length} of{" "}
+                            <strong className="text-slate-700">
+                              {totalMatchingMembers.toLocaleString()}
+                            </strong>{" "}
+                            members
+                          </span>
+                          <span className="text-emerald-700 font-semibold">
+                            Keep typing to narrow results
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
